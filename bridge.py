@@ -18,8 +18,22 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-BRIDGE_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(BRIDGE_DIR, "config.json")
+from aside_session import (
+    ModelResolutionError,
+    create_new_session,
+    merge_model_ids,
+    read_connected_providers,
+    resolve_model,
+)
+
+BRIDGE_DIR = os.path.expanduser(
+    os.environ.get("ASIDE_BRIDGE_DIR")
+    or os.path.dirname(os.path.abspath(__file__))
+)
+CONFIG_PATH = os.path.expanduser(
+    os.environ.get("ASIDE_BRIDGE_CONFIG")
+    or os.path.join(BRIDGE_DIR, "config.json")
+)
 STATE_PATH = os.path.join(BRIDGE_DIR, "state.json")
 LOG_PATH = os.path.join(BRIDGE_DIR, "bridge.log")
 MEDIA_DIR = os.path.join(BRIDGE_DIR, "media")
@@ -278,23 +292,16 @@ _PRESET = _style_preset(STYLE_NAME)
 DEFAULT_PERSONA = _PRESET["persona"]
 STYLE_TAG = CONFIG.get("style_tag") or _PRESET["tag"]
 
-def detect_aside_root():
-    """The Aside account directory this machine is signed in to.
 
-    Mirrors setup.py's detection (and desktop.ts's) so an empty path in
-    config.json resolves to the account the desktop app is actually using,
-    not a hardcoded u/0. Anything the file cannot be read as an object with
-    a plain non-negative integer id falls back to u/0, which is both the
-    old behaviour and the right answer for a single-account install.
-    """
+def detect_aside_root():
+    """Return the active Aside account directory, falling back to ``u/0``."""
+
     accounts = os.path.expanduser("~/.aside/accounts.json")
     try:
-        with open(accounts, encoding="utf-8", errors="replace") as f:
-            parsed = json.load(f)
+        with open(accounts, encoding="utf-8", errors="replace") as handle:
+            parsed = json.load(handle)
         current = parsed.get("currentAccountId") if isinstance(parsed, dict) \
             else None
-        # isinstance(True, int) is True in Python, and u/True is not an
-        # account directory.
         if isinstance(current, int) and not isinstance(current, bool) \
                 and current >= 0:
             return os.path.expanduser("~/.aside/u/%d" % current)
@@ -304,17 +311,13 @@ def detect_aside_root():
 
 
 def config_path(key, fallback):
-    """A path from config.json, where EMPTY means "work it out yourself".
+    """Resolve a configured path, treating an empty value as unspecified."""
 
-    `CONFIG.get(key, default)` only applies the default when the key is
-    ABSENT -- and config.example.json ships these three keys present and
-    empty on purpose, so the documented manual install ("copy the example,
-    fill in token/chat_id/owner_name") produced SESSIONS_DIR="" and
-    ASIDE_CLI="", i.e. os.listdir('') and a spawn of ''. Empty now means
-    the same thing the example says it means: detect it.
-    """
     raw = str(CONFIG.get(key) or "").strip()
-    return os.path.expanduser(raw or fallback)
+    if raw:
+        return os.path.expanduser(raw)
+    resolved_fallback = fallback() if callable(fallback) else fallback
+    return os.path.expanduser(resolved_fallback)
 
 
 TOKEN = CONFIG["token"]
@@ -322,10 +325,13 @@ CHAT_ID = CONFIG["chat_id"]
 API = "https://api.telegram.org/bot%s/" % TOKEN
 OWNER = CONFIG.get("owner_name", "the user")
 SESSIONS_DIR = config_path(
-    "sessions_dir", os.path.join(detect_aside_root(), "sessions"))
+    "sessions_dir", lambda: os.path.join(detect_aside_root(), "sessions"))
 ASIDE_CLI = config_path(
     "aside_cli", "~/.aside/cli/Aside CLI.app/Contents/MacOS/aside")
 EXEC_TIMEOUT = int(CONFIG.get("exec_timeout_seconds", 1200))
+SESSION_EVIDENCE_TIMEOUT = float(
+    CONFIG.get("session_evidence_timeout_seconds", 15)
+)
 PERSONA_PROMPT = CONFIG.get("persona_prompt") or \
     DEFAULT_PERSONA.format(owner=OWNER)
 
@@ -504,22 +510,8 @@ def session_msg_file(session_id):
 
 
 def open_transcript(path):
-    """Open a session transcript for reading, tolerating bad bytes.
+    """Open an append-only Aside transcript without crashing on torn UTF-8."""
 
-    Every read here is of a file another process is appending to, so a
-    read can land mid-character and split a multi-byte sequence. Plain
-    `open()` decodes strictly and raises UnicodeDecodeError from the line
-    ITERATOR -- outside the per-line `except ValueError` that guards
-    json.loads, and not an OSError, so none of the callers' handlers
-    caught it. In the poll loop that is an uncaught traceback on a file
-    that will be perfectly readable a millisecond later.
-
-    `errors="replace"` turns a torn character into U+FFFD, which makes
-    that one line fail json.loads and be skipped by the guard that is
-    already there -- degrading by a line instead of by a process. The
-    encoding is pinned too: these files are UTF-8 whatever the machine's
-    locale says.
-    """
     return open(path, encoding="utf-8", errors="replace")
 
 
@@ -544,7 +536,7 @@ def read_assistant_since(msg_file, byte_offset):
     return "\n\n".join(texts)
 
 
-def read_error_since(msg_file, byte_offset, strict=False):
+def read_error_since(msg_file, byte_offset):
     """Return the provider error this turn failed with, or "".
 
     A refused turn is written as an assistant row with
@@ -555,14 +547,7 @@ def read_error_since(msg_file, byte_offset, strict=False):
     exits 0, and the turn used to be reported as "done, but no text
     came back. odd." That is a rate limit, and saying so is the
     difference between a user retrying later and a user thinking the
-    mac is broken.
-
-    `strict=True` re-raises instead of reporting an unreadable file as
-    "no error found". Reporting a turn's outcome can safely degrade to
-    silence; DECIDING that a session is healthy cannot -- see heavy_new,
-    where a swallowed read failure would activate the very session this
-    check exists to reject.
-    """
+    mac is broken."""
     err = ""
     try:
         with open_transcript(msg_file) as f:
@@ -580,8 +565,7 @@ def read_error_since(msg_file, byte_offset, strict=False):
                 if text:
                     err = text
     except OSError:
-        if strict:
-            raise
+        pass
     return err
 
 
@@ -589,6 +573,12 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def run_aside(prompt, session_id=None, model=None, effort=None):
+    if model:
+        try:
+            model = resolve_configured_model(model).qualified_model
+        except ModelResolutionError as exc:
+            log("EXEC blocked model configuration: %s" % exc.diagnostic)
+            return -2, "", exc.user_message
     log("EXEC start session=%s model=%s effort=%s"
         % (session_id or "-", model or "-", effort or "-"))
     t0 = time.time()
@@ -596,10 +586,10 @@ def run_aside(prompt, session_id=None, model=None, effort=None):
     if session_id:
         cmd += ["--session", session_id]
     if model:
-        cmd += ["-m", MODEL_IDS.get(model, model)]
+        cmd += ["-m", model]
     if effort:
         cmd += ["--effort", effort]
-    cmd.append(prompt)
+    cmd += ["--", prompt]
     try:
         p = subprocess.run(
             cmd, capture_output=True, text=True, timeout=EXEC_TIMEOUT
@@ -641,21 +631,13 @@ def newest_session_id(exclude, must_contain=None, newer_than=0):
 
 
 def merged_map(key, defaults):
-    """`defaults`, with the config's own entries laid over the top.
+    """Merge valid configured entries over built-in defaults."""
 
-    These maps used to be `CONFIG.get(key) or {defaults}`, which is
-    all-or-nothing: naming ONE model in config.json silently discarded
-    every other built-in entry. config.example.json ships a short
-    illustrative map, so the documented way to customise one model was
-    also the way to break the other ten -- and the breakage is invisible
-    until a /model that used to work starts sending an unqualified id.
-    Merging makes a partial map mean what it looks like it means.
-    """
-    out = dict(defaults)
+    merged = dict(defaults)
     override = CONFIG.get(key)
     if isinstance(override, dict):
-        out.update(override)
-    return out
+        merged.update(override)
+    return merged
 
 
 MODEL_ALIASES = merged_map("model_aliases", {
@@ -664,54 +646,23 @@ MODEL_ALIASES = merged_map("model_aliases", {
     "opus": "claude-opus-4-8",
 })
 
-# `aside exec -m <id>` resolves a bare model id against the account's
-# default provider (currently openai-codex), so a bare claude id fails
-# as "openai-codex/claude-sonnet-5 is not available for this account".
-# Qualify every model the bridge speaks with the provider that actually
-# hosts it. This is what makes /new (which creates a fresh session)
-# work instead of silently leaving an empty session dir behind. Keys
-# are the bare ids used in state, config and model_aliases; values are
-# what `aside exec -m` accepts.
-MODEL_IDS = merged_map("model_ids", {
-    "claude-sonnet-5": "claude-code/claude-sonnet-5",
-    "claude-fable-5": "claude-code/claude-fable-5",
-    "claude-opus-4-8": "claude-code/claude-opus-4-8",
-    "claude-opus-5": "claude-code/claude-opus-5",
-    "claude-haiku-4-5": "claude-code/claude-haiku-4-5",
-    "gpt-5.6": "openai-codex/gpt-5.6-luna",
-    "gpt-5.6-luna": "openai-codex/gpt-5.6-luna",
-    "gpt-5.6-terra": "openai-codex/gpt-5.6-terra",
-    "gpt-5.5": "openai-codex/gpt-5.5",
-    "gpt-5.4": "openai-codex/gpt-5.4",
-    "gpt-5.4-mini": "openai-codex/gpt-5.4-mini",
-})
+MODEL_IDS = merge_model_ids(CONFIG)
 
 CONTEXT_WINDOWS = merged_map("context_windows", {
     "claude-sonnet-5": 200000,
     "claude-fable-5": 200000,
     "claude-opus-4-8": 200000,
 })
-
-
-def model_switch_hint():
-    """A `/model ...` example that this install will actually accept.
-
-    The refusal message hardcoded "/model sonnet". `sonnet` is only an
-    alias because the DEFAULT alias map has it; an install that sets its
-    own `model_aliases` was told to type a command that would then be
-    read as a literal model id. Name an alias this config really has,
-    and fall back to a known-good qualified id when it has none.
-    """
-    if "sonnet" in MODEL_ALIASES:
-        return "/model sonnet"
-    for alias in sorted(MODEL_ALIASES):
-        return "/model %s" % alias
-    for bare in sorted(MODEL_IDS):
-        return "/model %s" % bare
-    return "/model <model-id>"
 CREDENTIALS_PATH = config_path(
     "credentials_path",
-    os.path.join(detect_aside_root(), "credentials.json"))
+    lambda: os.path.join(detect_aside_root(), "credentials.json"))
+
+
+def resolve_configured_model(selection):
+    """Resolve a bridge model only through a connected Aside provider."""
+
+    providers = read_connected_providers(CREDENTIALS_PATH)
+    return resolve_model(selection, MODEL_IDS, providers)
 
 
 def fmt_reset(iso_str):
@@ -1196,55 +1147,42 @@ def _prepare_new_session(sid):
 
 def heavy_new():
     send_text("spinning up a fresh session...")
-    code, out, err = run_aside(
-        PERSONA_PROMPT, model=state["model"], effort="low"
+    try:
+        resolved = resolve_configured_model(state["model"])
+    except ModelResolutionError as exc:
+        log("NEW blocked model configuration: %s" % exc.diagnostic)
+        send_text(exc.user_message)
+        return
+
+    result = create_new_session(
+        resolved=resolved,
+        prompt=PERSONA_PROMPT,
+        sessions_dir=SESSIONS_DIR,
+        marker="permanent Telegram thread",
+        execute=lambda qualified_model: run_aside(
+            PERSONA_PROMPT,
+            model=qualified_model,
+            effort="low",
+        ),
+        timeout_seconds=SESSION_EVIDENCE_TIMEOUT,
     )
-    if True:  # keep original structure below
-        if code != 0:
-            send_text("couldn't create session: %s" % (err or out)[:300])
-            return
-        time.sleep(1)
-        sid = newest_session_id(
-            exclude=state.get("session_id") or "",
-            must_contain="permanent telegram thread",
-            newer_than=time.time() - 300,
+    log(
+        "NEW status=%s error=%s model=%s diagnostic=%s"
+        % (
+            result.status,
+            result.error_code or "-",
+            result.qualified_model or "-",
+            result.diagnostic,
         )
-        if not sid:
-            send_text("session created but i couldn't find its id, "
-                      "check the log")
-            return
-        # aside exec exits 0 even when the provider refuses the very
-        # first turn (bad/unauthorized model), which writes a transcript
-        # with stopReason="error" and no content. Without this check the
-        # bridge would switch onto a session that dies on its first real
-        # message.
-        #
-        # An UNREADABLE transcript is not a pass. read_error_since returns
-        # "" both for "no error in there" and for "could not read it at
-        # all", and treating those the same is how the check ends up
-        # waving through the exact session it exists to catch. Say what
-        # happened instead of switching onto something unverified.
-        mf = session_msg_file(sid)
-        if not mf or not os.path.isfile(mf):
-            send_text("session %s was created but has no transcript yet, "
-                      "so i can't tell if it started cleanly. not "
-                      "switching to it -- try /new again" % sid)
-            return
-        try:
-            failed = read_error_since(mf, 0, strict=True)
-        except OSError as e:
-            send_text("couldn't read the new session's transcript (%s), "
-                      "so i'm not switching to it -- try /new again"
-                      % str(e)[:120])
-            return
-        if failed:
-            send_text("fresh session couldn't start: %s -- try %s"
-                      % (failed[:200], model_switch_hint()))
-            return
-        state["session_id"] = sid
-        save_json(STATE_PATH, state)
-        _prepare_new_session(sid)
-        send_text("fresh session ready (%s)" % sid)
+    )
+    if result.status != "created" or not result.session_id:
+        send_text(result.user_message)
+        return
+
+    state["session_id"] = result.session_id
+    save_json(STATE_PATH, state)
+    _prepare_new_session(result.session_id)
+    send_text("fresh session ready (%s)" % result.session_id)
 
 
 def tg_send_status(text):
